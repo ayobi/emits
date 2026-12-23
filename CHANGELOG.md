@@ -5,6 +5,30 @@ All notable changes to EMITS will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **EUKARYOME 2.1 headers were read as UNITE, which merged unrelated species in
+  species-level tables.** Release 2.1 changed the header layout from colon-delimited
+  fields to `accession;k__...;...;g__Genus;s__epithet`. EMITS took the `k__` prefixes as
+  UNITE and kept only the epithet, so species in different genera that share an epithet
+  were summed into one row. With `--db-format eukaryome` the headers were not read at all
+  and everything was reported as Unclassified. Both layouts are now recognised, by `auto`
+  and by `--db-format eukaryome`.
+
+  **Users who ran EMITS 0.2.0 against EUKARYOME 2.1 should regenerate their species
+  tables.** Raw per-accession output, UNITE runs and runs against colon-delimited
+  EUKARYOME releases are unaffected.
+
+- `unclassified` in EUKARYOME 2.1 is now treated as missing, like the single dot in earlier
+  releases, instead of as a taxon name.
+
+### Added
+
+- `emits run` warns when reference headers cannot be read as EUKARYOME, instead of silently
+  reporting them as Unclassified.
+
 ## [0.2.0] - 2026-08-25
 
 ### Fixed

@@ -106,7 +106,7 @@ enum Commands {
     /// the taxonomy extracted from each. Use this to confirm that a new
     /// database release still parses correctly:
     ///
-    ///   grep '^>' General_EUK_ITS_v2.0.fasta | head -20 | emits check-db --db-format eukaryome
+    ///   grep '^>' General_EUK_ITS_v2.1.fasta | head -20 | emits check-db --db-format eukaryome
     CheckDb {
         /// Reference database header format [unite, eukaryome, auto]
         #[arg(long, default_value = "auto")]
@@ -281,6 +281,24 @@ fn main() -> Result<()> {
                 eprintln!("Detected reference database format: {:?}", detected);
                 detected
             });
+            // A database release with a new header layout would otherwise turn
+            // into "Unclassified" abundance with no explanation.
+            if resolved_db_format == taxonomy::DbFormat::Eukaryome {
+                let unparsed = result
+                    .abundances
+                    .keys()
+                    .filter(|h| taxonomy::Taxonomy::try_from_eukaryome_header(h).is_none())
+                    .count();
+                if unparsed > 0 {
+                    eprintln!(
+                        "Warning: {} of {} reference headers could not be read as EUKARYOME \
+                         and will be reported as Unclassified. Check the database with \
+                         'emits check-db'.",
+                        unparsed,
+                        result.abundances.len()
+                    );
+                }
+            }
             let em_agg =
                 taxonomy::aggregate_abundances(&result.abundances, tax_rank, resolved_db_format);
             let agg_path = output.replace(".tsv", &format!("_{}.tsv", rank));
