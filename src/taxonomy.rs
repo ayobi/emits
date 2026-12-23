@@ -4,10 +4,12 @@
 //! ranks (kingdom through species), and provides aggregation of per-accession
 //! abundances to any taxonomic level.
 //!
-//! Two header formats are supported:
+//! Two databases are supported:
 //!
 //! * [`DbFormat::Unite`] — UNITE, pipe-delimited with `k__`/`p__`/... prefixes.
-//! * [`DbFormat::Eukaryome`] — EUKARYOME general FASTA, colon-delimited.
+//! * [`DbFormat::Eukaryome`] — EUKARYOME general FASTA, in either of its two
+//!   layouts: colon-delimited (earlier releases) or semicolon-delimited with
+//!   `k__`/`p__`/... prefixes (release 2.1).
 //!
 //! The EUKARYOME general FASTA release is described in Tedersoo et al. (2024)
 //! *Database* baae043: fields are separated by colons, the nomenclature and
@@ -16,9 +18,14 @@
 //! *species epithet only*. Ranks below the level of identification are written
 //! as a single dot.
 //!
+//! Release 2.1 changed the layout to `accession;k__...;...;g__...;s__epithet`,
+//! with `unclassified` in place of the dot. It resembles a UNITE lineage but
+//! still carries the epithet alone, so it must not be read as UNITE: doing so
+//! merges every species that shares an epithet.
+//!
 //! Because the number of leading metadata fields is not guaranteed stable
 //! across releases, the EUKARYOME parser anchors on the **trailing** seven
-//! fields rather than on fixed offsets, and refuses to guess when a header does
+//! fields rather than on fixed offsets (colon layout), and refuses to guess when a header does
 //! not have the expected shape (see [`Taxonomy::try_from_eukaryome_header`]).
 
 use std::collections::HashMap;
@@ -28,7 +35,8 @@ use std::collections::HashMap;
 pub enum DbFormat {
     /// UNITE: `Species_name|accession|SH_id|type|k__X;p__X;...;s__X`
     Unite,
-    /// EUKARYOME general FASTA: colon-delimited, trailing 7 taxonomy fields.
+    /// EUKARYOME general FASTA: colon-delimited with 7 trailing taxonomy
+    /// fields, or (release 2.1) `accession;k__X;p__X;...;s__epithet`.
     Eukaryome,
 }
 
@@ -38,6 +46,17 @@ const EUKARYOME_MARKERS: [&str; 6] = ["SSU", "ITS", "LSU", "SSU-ITS", "ITS-LSU",
 
 /// Number of trailing colon-separated fields carrying taxonomy in EUKARYOME.
 const EUKARYOME_TAX_FIELDS: usize = 7;
+
+/// True for the EUKARYOME 2.1 layout: `accession;k__...;p__...;...;s__...`.
+///
+/// The accession is not required to start with `EUK`, because some entries
+/// carry an INSDC accession instead. UNITE headers always contain a pipe.
+fn is_prefixed_eukaryome(header: &str) -> bool {
+    !header.contains('|')
+        && header.split_once(';').is_some_and(|(accession, rest)| {
+            !accession.trim().is_empty() && !accession.contains("__") && rest.starts_with("k__")
+        })
+}
 
 impl DbFormat {
     pub fn from_str(s: &str) -> Option<Self> {
@@ -54,11 +73,15 @@ impl DbFormat {
 
     /// Infer the header format from a single header string.
     ///
-    /// UNITE headers are pipe-delimited and carry `k__`-style rank prefixes;
-    /// either signal alone is taken as conclusive. Anything else with enough
+    /// EUKARYOME 2.1 also uses `k__`-style prefixes, so its layout is checked
+    /// first. Otherwise a pipe or a rank prefix, either signal alone, is taken
+    /// as conclusive for UNITE. Anything else with enough
     /// colon-separated fields to carry a full lineage is treated as EUKARYOME.
     /// Ambiguous input falls back to UNITE, preserving prior behaviour.
     pub fn detect(header: &str) -> Self {
+        if is_prefixed_eukaryome(header) {
+            return DbFormat::Eukaryome;
+        }
         if header.contains("k__") || header.contains('|') {
             return DbFormat::Unite;
         }
@@ -113,15 +136,30 @@ pub struct Taxonomy {
 
 /// Normalise an EUKARYOME taxonomy field.
 ///
-/// Ranks below the level of identification are written as a single dot; a run
-/// of dots is also treated as absent. Underscores are converted to spaces so
+/// Ranks below the level of identification are written as a single dot, or as
+/// `unclassified` from release 2.1; a run of dots is also treated as absent.
+/// Placeholder names such as `Densosporales.fam14` are kept. Underscores are converted to spaces so
 /// that species keys match the UNITE code path.
 fn euk_field(raw: &str) -> String {
     let t = raw.trim();
-    if t.is_empty() || t.chars().all(|c| c == '.') {
+    if t.is_empty() || t.chars().all(|c| c == '.') || t.eq_ignore_ascii_case("unclassified") {
         return String::new();
     }
     t.replace('_', " ")
+}
+
+/// Combine an EUKARYOME genus and species field into a species key.
+///
+/// EUKARYOME carries the epithet alone; UNITE carries the binomial. The
+/// binomial is rebuilt so that species keys are comparable across databases. A
+/// field that already holds a full name is left as it is.
+fn euk_species(genus: &str, field: String) -> String {
+    let is_full_name = field.starts_with(char::is_uppercase);
+    if field.is_empty() || genus.is_empty() || is_full_name {
+        field
+    } else {
+        format!("{} {}", genus, field)
+    }
 }
 
 impl Taxonomy {
@@ -206,11 +244,17 @@ impl Taxonomy {
     ///
     /// # Format
     ///
-    /// Fields are colon-delimited. Taxonomy occupies the final seven fields:
-    /// kingdom, phylum, class, order, family, genus, species **epithet**. The
-    /// epithet is combined with the genus to produce a binomial, since
-    /// EUKARYOME stores `sapiens` where UNITE stores `Homo_sapiens`.
+    /// Earlier releases are colon-delimited. Taxonomy occupies the final seven
+    /// fields: kingdom, phylum, class, order, family, genus, species
+    /// **epithet**. Release 2.1 is semicolon-delimited, with a `k__`-style
+    /// prefix on each rank. In both, the epithet is combined with the genus to
+    /// produce a binomial, since EUKARYOME stores `sapiens` where UNITE stores
+    /// `Homo_sapiens`.
     pub fn try_from_eukaryome_header(header: &str) -> Option<Self> {
+        if is_prefixed_eukaryome(header) {
+            return Taxonomy::try_from_prefixed_eukaryome(header);
+        }
+
         let parts: Vec<&str> = header.split(':').collect();
         if parts.len() < EUKARYOME_TAX_FIELDS + 1 {
             return None;
@@ -241,17 +285,7 @@ impl Taxonomy {
         let order = euk_field(tax[3]);
         let family = euk_field(tax[4]);
         let genus = euk_field(tax[5]);
-        let epithet = euk_field(tax[6]);
-
-        // EUKARYOME carries the epithet alone; UNITE carries the binomial.
-        // Reconstruct a binomial so species keys are comparable across formats.
-        let species = if epithet.is_empty() {
-            String::new()
-        } else if genus.is_empty() || epithet.starts_with(&genus) {
-            epithet
-        } else {
-            format!("{} {}", genus, epithet)
-        };
+        let species = euk_species(&genus, euk_field(tax[6]));
 
         Some(Taxonomy {
             raw: header.to_string(),
@@ -268,12 +302,45 @@ impl Taxonomy {
         })
     }
 
+    /// Parse the EUKARYOME 2.1 layout. Every rank must be present, so that a
+    /// further format change is reported rather than guessed at.
+    fn try_from_prefixed_eukaryome(header: &str) -> Option<Self> {
+        let (accession, lineage) = header.split_once(';')?;
+        let rank = |prefix: &str| {
+            lineage
+                .split(';')
+                .find_map(|field| field.trim().strip_prefix(prefix))
+                .map(euk_field)
+        };
+        let genus = rank("g__")?;
+        let species = euk_species(&genus, rank("s__")?);
+
+        Some(Taxonomy {
+            raw: header.to_string(),
+            accession: accession.trim().to_string(),
+            sh_id: String::new(),
+            marker: String::new(),
+            kingdom: rank("k__")?,
+            phylum: rank("p__")?,
+            class: rank("c__")?,
+            order: rank("o__")?,
+            family: rank("f__")?,
+            genus,
+            species,
+        })
+    }
+
     /// Parse an EUKARYOME header, degrading to an unclassified record when the
     /// header cannot be interpreted.
     pub fn from_eukaryome_header(header: &str) -> Self {
         Taxonomy::try_from_eukaryome_header(header).unwrap_or_else(|| Taxonomy {
             raw: header.to_string(),
-            accession: header.split(':').next().unwrap_or("").trim().to_string(),
+            accession: header
+                .split([':', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string(),
             ..Default::default()
         })
     }
@@ -483,6 +550,87 @@ mod tests {
         let tax = Taxonomy::from_eukaryome_header("EUK1:ITS:Fungi");
         assert_eq!(tax.accession, "EUK1");
         assert_eq!(tax.species, "");
+    }
+
+    // ── EUKARYOME 2.1 layout ─────────────────────────────────────────────
+
+    /// Copied verbatim from General_EUK_ITS_v2.1.fasta.
+    const EUK21_REAL: &str = "EUK0943616;k__Fungi;p__Mucoromycota;c__Endogonomycetes;o__Densosporales;f__Densosporales.fam14;g__Densosporales.fam14.gen02;s__unclassified";
+    const EUK21_FUSARIUM: &str = "EUK0000001;k__Fungi;p__Ascomycota;c__Sordariomycetes;o__Hypocreales;f__Nectriaceae;g__Fusarium;s__australis";
+    /// Some entries carry an INSDC accession rather than an EUK identifier.
+    const EUK21_CORTINARIUS: &str = "XX000001;k__Fungi;p__Basidiomycota;c__Agaricomycetes;o__Agaricales;f__Cortinariaceae;g__Cortinarius;s__australis";
+
+    #[test]
+    fn test_parse_eukaryome_21_header() {
+        let tax = Taxonomy::try_from_eukaryome_header(EUK21_FUSARIUM).expect("should parse");
+        assert_eq!(tax.accession, "EUK0000001");
+        assert_eq!(tax.kingdom, "Fungi");
+        assert_eq!(tax.phylum, "Ascomycota");
+        assert_eq!(tax.class, "Sordariomycetes");
+        assert_eq!(tax.order, "Hypocreales");
+        assert_eq!(tax.family, "Nectriaceae");
+        assert_eq!(tax.genus, "Fusarium");
+        assert_eq!(tax.species, "Fusarium australis");
+    }
+
+    #[test]
+    fn test_eukaryome_21_unclassified_and_placeholders() {
+        let tax = Taxonomy::try_from_eukaryome_header(EUK21_REAL).expect("should parse");
+        assert_eq!(tax.accession, "EUK0943616");
+        // Placeholder names are informative and are kept.
+        assert_eq!(tax.genus, "Densosporales.fam14.gen02");
+        // `unclassified` is not a species name.
+        assert_eq!(tax.species, "");
+    }
+
+    #[test]
+    fn test_eukaryome_21_full_name_not_doubled() {
+        let header = EUK21_FUSARIUM.replace("s__australis", "s__Fusarium_australis");
+        let tax = Taxonomy::try_from_eukaryome_header(&header).expect("should parse");
+        assert_eq!(tax.species, "Fusarium australis");
+    }
+
+    #[test]
+    fn test_eukaryome_21_missing_rank_is_rejected() {
+        let header = EUK21_FUSARIUM.replace("f__Nectriaceae;", "");
+        assert!(Taxonomy::try_from_eukaryome_header(&header).is_none());
+        // Degrading variant keeps the accession and invents nothing.
+        let tax = Taxonomy::from_eukaryome_header(&header);
+        assert_eq!(tax.accession, "EUK0000001");
+        assert_eq!(tax.species, "");
+    }
+
+    #[test]
+    fn test_detect_eukaryome_21() {
+        for header in [EUK21_REAL, EUK21_FUSARIUM, EUK21_CORTINARIUS] {
+            assert_eq!(DbFormat::detect(header), DbFormat::Eukaryome);
+        }
+        // Both UNITE layouts, and a bare UNITE lineage, are still UNITE.
+        for header in [
+            "Fusarium_oxysporum|JF910285|SH1061784.10FU|refs|k__Fungi;p__Ascomycota;c__Sordariomycetes;o__Hypocreales;f__Nectriaceae;g__Fusarium;s__Fusarium_oxysporum",
+            "UDB016649|k__Fungi;p__Basidiomycota;c__Agaricomycetes;o__Russulales;f__Peniophoraceae;g__Peniophora;s__Peniophora_albobadia_sp|SH1281904.10FU",
+            "k__Fungi;p__Ascomycota;c__Sordariomycetes;o__Hypocreales;f__Nectriaceae;g__Fusarium;s__Fusarium_oxysporum",
+        ] {
+            assert_eq!(DbFormat::detect(header), DbFormat::Unite);
+        }
+    }
+
+    #[test]
+    fn test_eukaryome_21_shared_epithets_are_not_merged() {
+        // Regression: 0.2.0 read these as UNITE, keyed species on the epithet
+        // alone, and pooled unrelated species into one row.
+        let abundances = HashMap::from([
+            (EUK21_FUSARIUM.to_string(), 0.5),
+            (EUK21_CORTINARIUS.to_string(), 0.3),
+            (EUK21_REAL.to_string(), 0.2),
+        ]);
+        let format = DbFormat::detect_many(abundances.keys().map(|s| s.as_str()));
+        let result = aggregate_abundances(&abundances, TaxRank::Species, format);
+
+        assert_eq!(result.abundances.len(), 3);
+        assert!((result.abundances["Fusarium australis"] - 0.5).abs() < 1e-9);
+        assert!((result.abundances["Cortinarius australis"] - 0.3).abs() < 1e-9);
+        assert!((result.abundances["Unclassified"] - 0.2).abs() < 1e-9);
     }
 
     // ── Format detection ─────────────────────────────────────────────────
